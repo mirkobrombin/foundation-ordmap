@@ -1,0 +1,280 @@
+package ordmap
+
+import std.text
+import vec
+
+struct spot {
+    // Counts the keys before the one that was looked for.
+    position usize
+    slot usize
+    found bool
+}
+
+// Values under keys that stay in order. Finding, adding and removing take time
+// with the logarithm of the size, and so does finding a position.
+struct Map<K, V> {
+    compare fn(K, K) i32
+    order order
+    keys vec.Vec<Option<K>>
+    values vec.Vec<Option<V>>
+
+    // Counts the keys.
+    fn Len(self) usize {
+        self.order.count()
+    }
+
+    // Tells whether there are no keys.
+    fn IsEmpty(self) bool {
+        self.order.root == 0
+    }
+
+    // Tells whether the key of a slot is less, the same or more.
+    fn way(self, slot usize, key K) i32 {
+        var out = 0
+        discard self.keys.Visit(
+            slot,
+            fn(held Option<K>) void capture(self, key, &out) {
+                match held {
+                    Some(other): {
+                        out = compared(self.compare, other, key)
+                    }
+                    None: {}
+                }
+            }
+        )
+        out
+    }
+
+    fn find(self, key K) spot {
+        var link = self.order.root
+        var out = spot { position = 0 slot = 0 found = false }
+        while link != 0 {
+            const slot = usize.From(link - 1)
+            const left = self.order.leftOf(link)
+            const way = self.way(slot, key)
+            if way > 0 {
+                link = left
+                continue
+            }
+            out.position += usize.From(self.order.size(left))
+            if way == 0 {
+                out.slot = slot
+                out.found = true
+                return out
+            }
+            out.position += 1
+            link = self.order.rightOf(link)
+        }
+        out
+    }
+
+    // Tells whether a key is there.
+    fn Has(self, key K) bool {
+        self.find(key).found
+    }
+
+    // Puts a value under a key and returns the one that was there.
+    fn Set(&self, $key K, $value V) Option<V> {
+        const spot = self.find(key)
+        if spot.found {
+            const before = self.values.Put(spot.slot, .Some(value)) else {
+                return .None
+            }
+            return before
+        }
+        const slot = self.order.take()
+        if slot == self.keys.Len() {
+            self.keys.Push(.Some(key))
+            self.values.Push(.Some(value))
+        } else {
+            discard self.keys.Put(slot, .Some(key))
+            discard self.values.Put(slot, .Some(value))
+        }
+        self.order.insert(spot.position, slot)
+        .None
+    }
+
+    // Shows the value under a key, and tells whether there is one.
+    fn Visit(self, key K, visit fn(V) void) bool {
+        const spot = self.find(key)
+        if !spot.found return false
+        self.show(spot.slot, fn(key K, value V) void capture(visit) {
+            visit(value)
+        })
+        true
+    }
+
+    // Lets a function change the value under a key, and tells whether there is
+    // one.
+    fn Edit(&self, key K, change fn(&V) void) bool {
+        const spot = self.find(key)
+        if !spot.found return false
+        const taken = self.values.Put(spot.slot, .None) else {
+            return false
+        }
+        match taken {
+            None: false
+            Some(value): {
+                var open = value
+                change(&open)
+                discard self.values.Put(spot.slot, .Some(open))
+                true
+            }
+        }
+    }
+
+    // Returns a copy of the value under a key.
+    fn At(self, key K, copy fn(V) V) Option<V> {
+        var out Option<V> = .None
+        discard self.Visit(key, fn(value V) void capture(copy, &out) {
+            out = .Some(copy(value))
+        })
+        out
+    }
+
+    // Takes a key with its value out and returns the value.
+    fn Remove(&self, key K) Option<V> {
+        const spot = self.find(key)
+        if !spot.found return .None
+        self.take(spot.position)
+    }
+
+    // Takes the key at a position out and returns its value.
+    fn RemoveAt(&self, position usize) Option<V> {
+        if position >= self.Len() return .None
+        self.take(position)
+    }
+
+    fn take(&self, position usize) Option<V> {
+        const slot = self.order.remove(position)
+        discard self.keys.Put(slot, .None)
+        const value = self.values.Put(slot, .None) else {
+            return .None
+        }
+        value
+    }
+
+    fn show(self, slot usize, visit fn(K, V) void) void {
+        discard self.keys.Visit(
+            slot,
+            fn(key Option<K>) void capture(self, slot, visit) {
+                match key {
+                    Some(name): self.showValue(slot, name, visit)
+                    None: {}
+                }
+            }
+        )
+    }
+
+    fn showValue(self, slot usize, key K, visit fn(K, V) void) void {
+        discard self.values.Visit(
+            slot,
+            fn(value Option<V>) void capture(key, visit) {
+                match value {
+                    Some(held): visit(key, held)
+                    None: {}
+                }
+            }
+        )
+    }
+
+    // Counts the keys that are less than this one, whether it is there or not.
+    // This is the position of the key, or the one that it would get.
+    fn Rank(self, key K) usize {
+        self.find(key).position
+    }
+
+    // Shows the key and the value at a position, counted from zero, and tells
+    // whether there are any.
+    fn VisitAt(self, position usize, visit fn(K, V) void) bool {
+        if position >= self.Len() return false
+        self.show(self.order.at(position), visit)
+        true
+    }
+
+    // Shows the first key with its value.
+    fn First(self, visit fn(K, V) void) bool {
+        self.VisitAt(0, visit)
+    }
+
+    // Shows the last key with its value.
+    fn Last(self, visit fn(K, V) void) bool {
+        if self.IsEmpty() return false
+        self.VisitAt(self.Len() - 1, visit)
+    }
+
+    // Shows the last key that is not more than this one, with its value.
+    fn Floor(self, key K, visit fn(K, V) void) bool {
+        const spot = self.find(key)
+        if spot.found return self.VisitAt(spot.position, visit)
+        if spot.position == 0 return false
+        self.VisitAt(spot.position - 1, visit)
+    }
+
+    // Shows the first key that is not less than this one, with its value.
+    fn Ceiling(self, key K, visit fn(K, V) void) bool {
+        self.VisitAt(self.Rank(key), visit)
+    }
+
+    // Visits all keys in order, with their values.
+    fn Each(self, visit fn(K, V) void) void {
+        self.EachPart(0, self.Len(), visit)
+    }
+
+    // Visits the keys from one position up to another one, which is not
+    // visited itself.
+    fn EachPart(self, from usize, end usize, visit fn(K, V) void) void {
+        self.order.each(
+            self.order.root,
+            u64.From(from),
+            u64.From(end),
+            fn(slot usize) void capture(self, visit) {
+                self.show(slot, visit)
+            }
+        )
+    }
+
+    // Visits the keys from one up to another one, which is not visited itself.
+    fn EachBetween(self, from K, end K, visit fn(K, V) void) void {
+        self.EachPart(self.Rank(from), self.Rank(end), visit)
+    }
+
+    // Drops all keys and values.
+    fn Clear(&self) void {
+        self.order = newOrder()
+        self.keys.Clear()
+        self.values.Clear()
+    }
+}
+
+fn compared<K>(compare fn(K, K) i32, left K, right K) i32 {
+    compare(left, right)
+}
+
+// Makes a map whose keys a function puts in order. It returns a number below
+// zero when the first key is less than the second one, above zero when it is
+// more, and zero when they are the same.
+fn New<K, V>($compare fn(K, K) i32) Map<K, V> {
+    Map<K, V> {
+        compare = compare
+        order = newOrder()
+        keys = vec.New<Option<K>>()
+        values = vec.New<Option<V>>()
+    }
+}
+
+// Makes a map with texts as keys, in the order of their characters.
+fn NewTexts<V>() Map<String, V> {
+    New<String, V>(fn(left String, right String) i32 {
+        text.Compare(left, right)
+    })
+}
+
+// Makes a map with numbers as keys, the lowest first.
+fn NewNumbers<V>() Map<i64, V> {
+    New<i64, V>(fn(left i64, right i64) i32 {
+        if left < right return -1
+        if left > right return 1
+        0
+    })
+}
